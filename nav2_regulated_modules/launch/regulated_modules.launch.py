@@ -83,12 +83,17 @@ class NavigationRewrittenYaml(RewrittenYaml):
             costmap['inflation_layer'].update(inflation_radius=inflation, cost_scaling_factor=2.5)
         navigator = config['regulated_navigator']['ros__parameters']
         # Budget the error against the original action goal, including planner quantization.
-        final_xy = float(navigator.get('autonomous_fixed_xy_tolerance', 0.01))
+        final_xy = float(navigator.get('autonomous_fixed_xy_tolerance', 0.03))
         if not 0.0 < final_xy < float('inf'):
             raise ValueError('autonomous_fixed_xy_tolerance must be finite and positive')
-        final_xy = min(final_xy, 0.01)
+        final_xy = min(final_xy, 0.03)
+        
+        cusp_xy = 0.03
         endpoint_budget = min(0.003, final_xy * 0.3)
-        speed = float(navigator.get('autonomous_fixed_max_speed', 0.5))
+        navigator.setdefault('autonomous_fixed_max_speed', 0.8)
+        speed = float(navigator['autonomous_fixed_max_speed'])
+        if not math.isfinite(speed) or speed <= 0.0:
+            raise ValueError('autonomous_fixed_max_speed must be finite and positive')
         short_pause_timeout = float(navigator.get('autonomous_fixed_short_pause_timeout', 0.5))
         resume_stable_duration = float(navigator.get('autonomous_fixed_resume_stable_duration', 0.15))
         localization_timeout = float(navigator.get('localization_timeout', 0.3))
@@ -107,9 +112,9 @@ class NavigationRewrittenYaml(RewrittenYaml):
                          # 最终航向与 controller 的 final goal checker 保持同一 3° 门限。
                          autonomous_fixed_yaw_tolerance=0.05235987755982988,
                          # 中间段复核容差与 cusp goal checker 对齐；状态格模式的终点旋转会带来厘米级滑移。
-                         autonomous_fixed_cusp_xy_tolerance=0.01,
+                         autonomous_fixed_cusp_xy_tolerance=cusp_xy,
                          # 分段判据必须与控制器一致，否则 navigator 认为的单段会被控制器再次切分。
-                         autonomous_fixed_rotation_distance=0.025,
+                         autonomous_fixed_rotation_distance=0.008,
                          # 旋转段位置验收半径，与控制器 rotation_position_tolerance 保持一致。
                          autonomous_fixed_rotation_position_tolerance=0.05,
                          autonomous_fixed_short_pause_timeout=short_pause_timeout,
@@ -136,15 +141,23 @@ class NavigationRewrittenYaml(RewrittenYaml):
         tracker.pop('tracking_angular_vel_limit', None)
         tracker.update(desired_linear_vel=speed, rotate_to_heading_angular_vel=0.4,
                        max_angular_accel=0.8, terminal_convergence_enabled=True,
-                       goal_final_approach_velocity=0.01,
-                       goal_stop_entry_tolerance=final_xy * 0.5,
+                       direct_tracking_max_yaw_error=0.05235987755982989,
+                       initial_yaw_tolerance=0.05235987755982989,
+                       goal_final_approach_velocity=0.03,
+                       goal_stop_entry_tolerance=min(final_xy * 0.5, cusp_xy),
                        goal_terminal_lookahead_dist=0.08,
                        goal_terminal_lookahead_min_dist=0.05,
                        goal_terminal_lookahead_max_dist=0.12,
                        goal_terminal_lookahead_reference_speed=0.1,
                        goal_terminal_lookahead_speed_gain=0.2)
+        autonomous_controller = dict(controller.get('AutonomousFixedPathController', {}))
+        tracking_mode = str(autonomous_controller.get('tracking_mode', 'stanley')).strip().lower()
+        if tracking_mode not in ('stanley', 'rpp'):
+            raise ValueError('AutonomousFixedPathController.tracking_mode must be stanley or rpp')
         controller['AutonomousFixedPathController'] = {
+            **autonomous_controller,
             'plugin': 'nav2_regulated_modules::AutonomousFixedPathController',
+            'tracking_mode': tracking_mode,
             'tracker': tracker, 'settle_duration': 0.5,
             'brake_stable_duration': 0.2,
             'cusp_settle_duration': 0.10, 'cusp_brake_stable_duration': 0.08,
@@ -157,7 +170,7 @@ class NavigationRewrittenYaml(RewrittenYaml):
             'max_angular_velocity': 0.4, 'max_angular_acceleration': 0.8,
             # 状态格网格上的纯旋转基元可能残留几毫米位移，按 2.5 cm 归为旋转段；
             # 旋转段无位移可消除误差，位置验收放宽到 5 cm 以吸收格心量化。
-            'rotation_distance': 0.025,
+            'rotation_distance': 0.008,
             'rotation_position_tolerance': 0.05,
             # 换向链路：换向点捕获半径与实测过零速度门限。
             'reversal_capture_radius': 0.01, 'reversal_cross_speed': 0.03,
@@ -175,7 +188,6 @@ class NavigationRewrittenYaml(RewrittenYaml):
             'obstacle_check_enabled': obstacle_check_enabled,
         }
         final_yaw = lattice_yaw
-        cusp_xy = 0.01
         final_controller_xy = final_xy
         for name, xy, yaw in [('autonomous_fixed_goal_checker', final_controller_xy, final_yaw),
                               ('autonomous_fixed_cusp_checker', cusp_xy, 0.08726646259971647)]:

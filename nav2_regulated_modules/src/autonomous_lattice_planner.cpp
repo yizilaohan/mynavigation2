@@ -32,6 +32,47 @@ public:
     {
       return plan;
     }
+    // 同一状态格内的纯旋转结果无法消除起点到目标的厘米级位置差；
+    // 若位置差超过最终验收容差，改造成“按需先对准行驶方向，再短距平移”的路径，终点朝向由终端对准完成。
+    bool pure_rotation = true;
+    for (const auto & pose : plan.poses) {
+      if (std::hypot(
+          pose.pose.position.x - plan.poses.front().pose.position.x,
+          pose.pose.position.y - plan.poses.front().pose.position.y) > 1e-4)
+      {
+        pure_rotation = false;
+        break;
+      }
+    }
+    const double start_goal_distance = std::hypot(
+      goal.pose.position.x - start.pose.position.x,
+      goal.pose.position.y - start.pose.position.y);
+    if (pure_rotation && start_goal_distance > 0.01)
+    {
+      nav_msgs::msg::Path translated;
+      translated.header = plan.header;
+      geometry_msgs::msg::PoseStamped start_pose = start;
+      geometry_msgs::msg::PoseStamped goal_pose = goal;
+      start_pose.header = plan.header;
+      goal_pose.header = plan.header;
+      const double bearing = std::atan2(
+        goal.pose.position.y - start.pose.position.y,
+        goal.pose.position.x - start.pose.position.x);
+      const double start_yaw = tf2::getYaw(start.pose.orientation);
+      if (std::abs(detail::fixedAngle(bearing - start_yaw)) > 1.0)
+      {
+        geometry_msgs::msg::PoseStamped align_pose = start_pose;
+        tf2::Quaternion rotation;
+        rotation.setRPY(0.0, 0.0, bearing);
+        align_pose.pose.orientation = tf2::toMsg(rotation);
+        translated.poses = {start_pose, align_pose, goal_pose};
+      }
+      else
+      {
+        translated.poses = {start_pose, goal_pose};
+      }
+      plan = std::move(translated);
+    }
     // 平滑器会按首段切线重写首点朝向；起点对齐必须使用真实起点朝向。
     if (start.header.frame_id.empty() || plan.header.frame_id.empty() ||
       start.header.frame_id == plan.header.frame_id)
@@ -59,46 +100,37 @@ public:
     {
       throw nav2_core::PlannerException("Same-cell lattice result has no translation segment for precise arrival");
     }
-    // 此处先对整条路径作等量平移，保留这一阶段的相对几何，后续再处理起点残差和末端航向。
-    for (auto & pose : plan.poses)
+    if (plan.poses.size() < 2)
     {
-      pose.pose.position.x += dx;
-      pose.pose.position.y += dy;
+      throw nav2_core::PlannerException("Same-cell lattice result has no translation segment for precise arrival");
+    }
+    const std::size_t count = plan.poses.size();
+    std::vector<double> remaining_arc(count, 0.0);
+    for (std::size_t i = count - 1; i > 0; --i)
+    {
+      remaining_arc[i - 1] = remaining_arc[i] +
+        detail::fixedDistance(plan.poses[i - 1], plan.poses[i]);
+    }
+    const double total_arc = remaining_arc.front();
+    const double correction_window = std::min(0.3, std::max(0.05, 0.5 * total_arc));
+    for (std::size_t i = 0; i < count; ++i)
+    {
+      const double weight = std::clamp(1.0 - remaining_arc[i] / correction_window, 0.0, 1.0);
+      plan.poses[i].pose.position.x += dx * weight;
+      plan.poses[i].pose.position.y += dy * weight;
     }
     plan.poses.back().pose.orientation = goal.pose.orientation;
-    if (plan.poses.size() >= 2)
+    const double need_x = start.pose.position.x - plan.poses.front().pose.position.x;
+    const double need_y = start.pose.position.y - plan.poses.front().pose.position.y;
+    if (std::hypot(need_x, need_y) > 1e-9)
     {
-      const double need_x = start.pose.position.x - plan.poses.front().pose.position.x;
-      const double need_y = start.pose.position.y - plan.poses.front().pose.position.y;
-      if (std::hypot(need_x, need_y) > 1e-9)
+      for (std::size_t i = 0; i < count; ++i)
       {
-        const std::size_t count = plan.poses.size();
-        std::vector<double> arc(count, 0.0);
-        for (std::size_t i = count - 1; i > 0; --i)
-        {
-          arc[i - 1] = arc[i] + std::hypot(
-            plan.poses[i - 1].pose.position.x - plan.poses[i].pose.position.x,
-            plan.poses[i - 1].pose.position.y - plan.poses[i].pose.position.y);
-        }
-        const double total = arc.front();
-        if (total > 1e-6)
-        {
-          for (std::size_t i = 0; i < count; ++i)
-          {
-            const double weight = arc[i] / total;
-            plan.poses[i].pose.position.x += need_x * weight;
-            plan.poses[i].pose.position.y += need_y * weight;
-          }
-        }
-        else
-        {
-          plan.poses.front().pose.position = start.pose.position;
-        }
+        const double weight = std::clamp(remaining_arc[i] / correction_window, 0.0, 1.0);
+        plan.poses[i].pose.position.x += need_x * weight;
+        plan.poses[i].pose.position.y += need_y * weight;
       }
     }
-    // 先归一换向点车头朝向，再合并终点前的近重合旋转点。
-    normalizeCusps(plan);
-    mergeTerminalRotation(plan);
     const auto footprint = _costmap_ros->getRobotFootprint();
     if (footprint.size() < 3)
     {
@@ -119,16 +151,12 @@ public:
       }
       unsigned int mx = 0;
       unsigned int my = 0;
-      // 只检查是否落在地图内；中心点落在内切膨胀区并不代表实际矩形足迹碰撞，
-      // Smac 自身也只按足迹判定，这里多一道中心代价检查会把可通行走廊误判为阻塞。
-      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(yaw) || !costmap->worldToMap(x, y, mx, my))
+      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(yaw) ||
+        !costmap->worldToMap(x, y, mx, my))
       {
         throw nav2_core::PlannerException("Lattice corrected pose is outside the costmap");
       }
       const double cost = checker.footprintCostAtPose(x, y, yaw, footprint);
-      // NO_INFORMATION(255) 数值上大于 LETHAL_OBSTACLE(254)，必须先单独判别未知区域，
-      // 否则 allow_unknown=1 时仍会被当作致命障碍拒绝。只有致命障碍（254）、足迹出图（-1）
-      // 以及禁用未知通行时的未知栅格才拒绝。
       const bool unknown = cost == nav2_costmap_2d::NO_INFORMATION;
       const bool lethal = !unknown && cost >= nav2_costmap_2d::LETHAL_OBSTACLE;
       if (cost < 0.0 || !std::isfinite(cost) || lethal || (unknown && !_allow_unknown))
@@ -138,31 +166,118 @@ public:
         throw nav2_core::PlannerException("Lattice corrected footprint is blocked or outside the costmap");
       }
     };
-    // Validate the actual start and the swept alignment to the corrected first sample.
-    auto previous = start;
-    validate(previous.pose.position.x, previous.pose.position.y, tf2::getYaw(previous.pose.orientation));
     const double sample_step = std::min(0.005, resolution * 0.5);
-    for (const auto & pose : plan.poses)
+    const auto validatePlan = [&](const nav_msgs::msg::Path & candidate)
     {
-      const double x0 = previous.pose.position.x;
-      const double y0 = previous.pose.position.y;
-      const double yaw0 = tf2::getYaw(previous.pose.orientation);
-      const double yaw_delta = std::remainder(tf2::getYaw(pose.pose.orientation) - yaw0, 2.0 * M_PI);
-      const double distance = std::hypot(pose.pose.position.x - x0, pose.pose.position.y - y0);
-      const double swept_distance = distance + radius * std::abs(yaw_delta);
-      if (!std::isfinite(swept_distance))
+      auto previous = start;
+      validate(previous.pose.position.x, previous.pose.position.y, tf2::getYaw(previous.pose.orientation));
+      for (const auto & pose : candidate.poses)
       {
-        throw nav2_core::PlannerException("Lattice path contains a non-finite pose");
+        const double x0 = previous.pose.position.x;
+        const double y0 = previous.pose.position.y;
+        const double yaw0 = tf2::getYaw(previous.pose.orientation);
+        const double yaw_delta = std::remainder(tf2::getYaw(pose.pose.orientation) - yaw0, 2.0 * M_PI);
+        const double distance = std::hypot(pose.pose.position.x - x0, pose.pose.position.y - y0);
+        const double swept_distance = distance + radius * std::abs(yaw_delta);
+        if (!std::isfinite(swept_distance))
+        {
+          throw nav2_core::PlannerException("Lattice path contains a non-finite pose");
+        }
+        const auto steps = static_cast<std::size_t>(std::max(1.0, std::ceil(swept_distance / sample_step)));
+        for (std::size_t i = 1; i <= steps; ++i)
+        {
+          const double t = static_cast<double>(i) / static_cast<double>(steps);
+          validate(x0 + t * (pose.pose.position.x - x0), y0 + t * (pose.pose.position.y - y0), yaw0 + t * yaw_delta);
+        }
+        previous = pose;
       }
-      const auto steps = static_cast<std::size_t>(std::max(1.0, std::ceil(swept_distance / sample_step)));
-      for (std::size_t i = 1; i <= steps; ++i)
+    };
+
+    struct CorrectionCandidate
+    {
+      double prune_radius;
+      double align_radius;
+    };
+    const CorrectionCandidate candidates[] = {
+      {0.0, 0.0}, {0.01, 0.0}, {0.02, 0.0}, {0.03, 0.0},
+      {0.0, 0.05}, {0.0, 0.10}, {0.0, 0.15},
+      {0.01, 0.10}, {0.02, 0.15}, {0.03, 0.20}
+    };
+    bool accepted = false;
+    double accepted_prune = 0.0;
+    double accepted_align = 0.0;
+    std::string last_error;
+    const double goal_yaw = tf2::getYaw(goal.pose.orientation);
+    for (const auto & option : candidates)
+    {
+      auto candidate = plan;
+      if (option.prune_radius > 0.0 && candidate.poses.size() > 2)
       {
-        const double t = static_cast<double>(i) / static_cast<double>(steps);
-        validate(x0 + t * (pose.pose.position.x - x0), y0 + t * (pose.pose.position.y - y0), yaw0 + t * yaw_delta);
+        const auto & goal_position = candidate.poses.back().pose.position;
+        std::vector<geometry_msgs::msg::PoseStamped> kept;
+        kept.reserve(candidate.poses.size());
+        for (std::size_t i = 0; i + 1 < candidate.poses.size(); ++i)
+        {
+          const auto & p = candidate.poses[i].pose.position;
+          if (std::hypot(p.x - goal_position.x, p.y - goal_position.y) <= option.prune_radius)
+          {
+            continue;
+          }
+          kept.push_back(candidate.poses[i]);
+        }
+        kept.push_back(candidate.poses.back());
+        if (kept.size() < 2 || kept.size() == candidate.poses.size())
+        {
+          continue;
+        }
+        candidate.poses = std::move(kept);
       }
-      previous = pose;
+      try
+      {
+        normalizeCusps(candidate);
+        mergeTerminalRotation(candidate);
+        if (option.align_radius > 0.0 && candidate.poses.size() >= 2)
+        {
+          const auto & goal_position = candidate.poses.back().pose.position;
+          geometry_msgs::msg::Quaternion aligned_orientation;
+          tf2::Quaternion quaternion;
+          quaternion.setRPY(0.0, 0.0, goal_yaw);
+          tf2::convert(quaternion, aligned_orientation);
+          for (std::size_t i = 1; i < candidate.poses.size(); ++i)
+          {
+            const auto & p = candidate.poses[i].pose.position;
+            if (std::hypot(p.x - goal_position.x, p.y - goal_position.y) <= option.align_radius)
+            {
+              candidate.poses[i].pose.orientation = aligned_orientation;
+            }
+          }
+        }
+        detail::splitFixedPath(candidate, 0.008);
+        validatePlan(candidate);
+        plan = std::move(candidate);
+        accepted = true;
+        accepted_prune = option.prune_radius;
+        accepted_align = option.align_radius;
+        break;
+      }
+      catch (const std::exception & exception)
+      {
+        last_error = exception.what();
+        if (option.prune_radius > 0.0 || option.align_radius > 0.0)
+        {
+          RCLCPP_WARN(_logger,
+            "Lattice correction candidate rejected (prune=%.3fm align=%.3fm): %s",
+            option.prune_radius, option.align_radius, exception.what());
+        }
+      }
     }
-    RCLCPP_INFO(_logger, "Lattice goal correction before freeze: dx=%.6f dy=%.6f m, poses=%zu, searches=1", dx, dy, plan.poses.size());
+    if (!accepted)
+    {
+      throw nav2_core::PlannerException("Lattice correction failed all candidates: " + last_error);
+    }
+    RCLCPP_INFO(_logger,
+      "Lattice goal correction before freeze: dx=%.6f dy=%.6f m, poses=%zu, searches=1, prune=%.3fm, align=%.3fm",
+      dx, dy, plan.poses.size(), accepted_prune, accepted_align);
     return plan;
   }
 
@@ -171,8 +286,9 @@ private:
   // 折返型自证失败即拒绝整条路径，避免把未经复核的朝向交给冻结端。
   void normalizeCusps(nav_msgs::msg::Path & plan)
   {
-    // 默认选项的分段阈值必须与协调器 autonomous_fixed_rotation_distance、控制器 rotation_distance 同值。
-    const detail::CuspNormalizeOptions options;
+    // 分段阈值必须与协调器 autonomous_fixed_rotation_distance、控制器 rotation_distance 同值。
+    detail::CuspNormalizeOptions options;
+    options.rotation_distance = 0.008;
     const auto result = detail::normalizeCuspHeadings(plan, options);
     if (!result.ok)
     {
@@ -283,7 +399,7 @@ private:
         space.freeState(goal_state);
         continue;
       }
-      // 采样间距必须明显大于 splitFixedPath 的 rotation_distance(2.5cm)，
+      // 采样间距必须明显大于 splitFixedPath 的 rotation_distance(0.8cm)，
       // 否则圆弧上相邻点的位移会被误判成纯旋转段。
       const std::size_t steps = static_cast<std::size_t>(
         std::max(2.0, std::ceil(reeds_shepp.length() / 0.05)));

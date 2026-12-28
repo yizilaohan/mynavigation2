@@ -14,6 +14,7 @@
 #include "tf2/utils.h"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <iomanip>
 #include <limits>
@@ -21,6 +22,230 @@
 
 namespace nav2_regulated_modules
 {
+namespace
+{
+struct StanleyProjection
+{
+  bool valid = false;
+  double x = 0.0;
+  double y = 0.0;
+  double tangent_x = 0.0;
+  double tangent_y = 0.0;
+  double path_yaw = 0.0;
+  double lateral_error = 0.0;
+};
+
+StanleyProjection projectOntoPath(
+  const nav_msgs::msg::Path & path, const std::size_t nearest_index,
+  const geometry_msgs::msg::Pose & robot)
+{
+  StanleyProjection result;
+  if (path.poses.size() < 2)
+  {
+    return result;
+  }
+  const double robot_x = robot.position.x;
+  const double robot_y = robot.position.y;
+  double best_distance_squared = std::numeric_limits<double>::infinity();
+  const auto consider = [&](const std::size_t segment)
+  {
+    const auto & a = path.poses[segment].pose.position;
+    const auto & b = path.poses[segment + 1].pose.position;
+    const double dx = b.x - a.x;
+    const double dy = b.y - a.y;
+    const double length_squared = dx * dx + dy * dy;
+    if (!std::isfinite(length_squared) || length_squared <= 1e-12)
+    {
+      return;
+    }
+    const double fraction = std::clamp(
+      ((robot_x - a.x) * dx + (robot_y - a.y) * dy) / length_squared, 0.0, 1.0);
+    const double projected_x = a.x + fraction * dx;
+    const double projected_y = a.y + fraction * dy;
+    const double distance_squared =
+      (robot_x - projected_x) * (robot_x - projected_x) +
+      (robot_y - projected_y) * (robot_y - projected_y);
+    if (distance_squared >= best_distance_squared)
+    {
+      return;
+    }
+    const double length = std::sqrt(length_squared);
+    best_distance_squared = distance_squared;
+    result.valid = true;
+    result.x = projected_x;
+    result.y = projected_y;
+    result.tangent_x = dx / length;
+    result.tangent_y = dy / length;
+    result.path_yaw = std::atan2(dy, dx);
+    result.lateral_error =
+      (robot_x - projected_x) * (-result.tangent_y) +
+      (robot_y - projected_y) * result.tangent_x;
+  };
+  const std::size_t first_segment = nearest_index > 2 ? nearest_index - 2 : 0;
+  const std::size_t last_segment = std::min(nearest_index + 2, path.poses.size() - 2);
+  for (std::size_t segment = first_segment; segment <= last_segment; ++segment)
+  {
+    consider(segment);
+  }
+  if (!result.valid)
+  {
+    for (std::size_t segment = 0; segment + 1 < path.poses.size(); ++segment)
+    {
+      consider(segment);
+    }
+  }
+  return result;
+}
+
+std::size_t curvatureArmIndex(
+  const nav_msgs::msg::Path & path, const std::size_t from, const int direction,
+  const double half_baseline)
+{
+  const std::size_t last = path.poses.size() - 1;
+  std::size_t index = from;
+  double arc = 0.0;
+  while (arc < half_baseline)
+  {
+    if ((direction < 0 && index == 0) || (direction > 0 && index == last))
+    {
+      break;
+    }
+    const std::size_t next = direction < 0 ? index - 1 : index + 1;
+    const auto & a = path.poses[index].pose.position;
+    const auto & b = path.poses[next].pose.position;
+    arc += std::hypot(b.x - a.x, b.y - a.y);
+    index = next;
+  }
+  return index;
+}
+
+double signedCurvatureAt(
+  const nav_msgs::msg::Path & path, const std::size_t index, const double max_curvature,
+  const double half_baseline)
+{
+  if (path.poses.size() < 3 || index >= path.poses.size())
+  {
+    return 0.0;
+  }
+  const std::size_t prev = curvatureArmIndex(path, index, -1, half_baseline);
+  const std::size_t next = curvatureArmIndex(path, index, 1, half_baseline);
+  if (prev == index || next == index)
+  {
+    return 0.0;
+  }
+  const auto & a = path.poses[prev].pose.position;
+  const auto & b = path.poses[index].pose.position;
+  const auto & c = path.poses[next].pose.position;
+  const double abx = b.x - a.x;
+  const double aby = b.y - a.y;
+  const double bcx = c.x - b.x;
+  const double bcy = c.y - b.y;
+  const double cross = abx * bcy - aby * bcx;
+  const double ab = std::hypot(abx, aby);
+  const double bc = std::hypot(bcx, bcy);
+  const double ac = std::hypot(c.x - a.x, c.y - a.y);
+  const double area = 0.5 * std::abs(cross);
+  if (area < 1e-5 || ab < 1e-3 || bc < 1e-3 || ac < 1e-3)
+  {
+    return 0.0;
+  }
+  const double radius = (ab * bc * ac) / (4.0 * area);
+  const double curvature = (cross > 0.0 ? 1.0 : -1.0) / radius;
+  return std::clamp(curvature, -max_curvature, max_curvature);
+}
+
+double previewMaxAbsCurvature(
+  const nav_msgs::msg::Path & path, const std::size_t start,
+  const double max_curvature, const double preview_distance, const double half_baseline)
+{
+  double max_abs = 0.0;
+  double arc = 0.0;
+  for (std::size_t index = start; index < path.poses.size(); ++index)
+  {
+    max_abs = std::max(
+      max_abs, std::abs(signedCurvatureAt(path, index, max_curvature, half_baseline)));
+    if (index + 1 < path.poses.size())
+    {
+      const auto & a = path.poses[index].pose.position;
+      const auto & b = path.poses[index + 1].pose.position;
+      arc += std::hypot(b.x - a.x, b.y - a.y);
+    }
+    if (arc >= preview_distance)
+    {
+      break;
+    }
+  }
+  return max_abs;
+}
+
+double geometricCurvatureSpeedLimitAt(
+  const nav_msgs::msg::Path & path, const std::size_t index,
+  const double max_curvature, const double half_baseline,
+  const double speed_ceiling, const double angular_speed_budget)
+{
+  const double kappa = std::abs(signedCurvatureAt(path, index, max_curvature, half_baseline));
+  if (kappa <= 1e-6)
+  {
+    return speed_ceiling;
+  }
+  return std::min(
+    speed_ceiling, std::min(angular_speed_budget / kappa, std::sqrt(0.1 / kappa)));
+}
+
+double previewMinCurvatureSpeedLimit(
+  const nav_msgs::msg::Path & path, const std::size_t start,
+  const double max_curvature, const double half_baseline,
+  const double speed_ceiling, const double angular_speed_budget,
+  const double clearance_distance)
+{
+  double minimum = geometricCurvatureSpeedLimitAt(
+    path, start, max_curvature, half_baseline, speed_ceiling, angular_speed_budget);
+  double arc = 0.0;
+  for (std::size_t index = start + 1; index < path.poses.size(); ++index)
+  {
+    const auto & a = path.poses[index - 1].pose.position;
+    const auto & b = path.poses[index].pose.position;
+    arc += std::hypot(b.x - a.x, b.y - a.y);
+    if (arc > clearance_distance)
+    {
+      break;
+    }
+    minimum = std::min(
+      minimum, geometricCurvatureSpeedLimitAt(
+        path, index, max_curvature, half_baseline, speed_ceiling, angular_speed_budget));
+  }
+  return minimum;
+}
+
+double coastingCurvatureSpeedLimit(
+  const nav_msgs::msg::Path & path, const std::size_t start,
+  const double max_curvature, const double half_baseline,
+  const double speed_ceiling, const double angular_speed_budget,
+  const double coast_deceleration, const double lookahead_distance)
+{
+  double target = geometricCurvatureSpeedLimitAt(
+    path, start, max_curvature, half_baseline, speed_ceiling, angular_speed_budget);
+  double arc = 0.0;
+  for (std::size_t index = start + 1; index < path.poses.size(); ++index)
+  {
+    const auto & a = path.poses[index - 1].pose.position;
+    const auto & b = path.poses[index].pose.position;
+    arc += std::hypot(b.x - a.x, b.y - a.y);
+    if (arc > lookahead_distance)
+    {
+      break;
+    }
+    const double local_limit = geometricCurvatureSpeedLimitAt(
+      path, index, max_curvature, half_baseline, speed_ceiling, angular_speed_budget);
+    const double allowed = std::sqrt(
+      local_limit * local_limit + 2.0 * coast_deceleration * arc);
+    target = std::min(target, allowed);
+  }
+  return target;
+}
+
+}
+
 void AutonomousFixedPathController::configure(const rclcpp_lifecycle::LifecycleNode::WeakPtr & parent, std::string name, std::shared_ptr<tf2_ros::Buffer> tf, std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap)
 {
   node_ = parent.lock();
@@ -80,6 +305,15 @@ void AutonomousFixedPathController::configure(const rclcpp_lifecycle::LifecycleN
   min_lookahead_dist_ = track("min_lookahead_dist", 0.25);
   max_lookahead_dist_ = track("max_lookahead_dist", 0.75);
   lookahead_time_ = track("lookahead_time", 1.5);
+  nav2_util::declare_parameter_if_not_declared(
+    node_, name + ".tracking_mode", rclcpp::ParameterValue(std::string("stanley")));
+  tracking_mode_ = node_->get_parameter(name + ".tracking_mode").as_string();
+  std::transform(tracking_mode_.begin(), tracking_mode_.end(), tracking_mode_.begin(),
+    [](const unsigned char c) {return static_cast<char>(std::tolower(c));});
+  if (tracking_mode_ != "stanley" && tracking_mode_ != "rpp")
+  {
+    throw std::invalid_argument("Autonomous fixed tracking_mode must be 'stanley' or 'rpp'");
+  }
   start_position_tolerance_ = track("start_position_tolerance", 1.20);
   direct_tracking_lateral_tolerance_ = track("direct_tracking_lateral_tolerance", 0.20);
   start_offset_speed_limit_ = track("start_offset_speed_limit", 0.30);
@@ -110,7 +344,80 @@ void AutonomousFixedPathController::configure(const rclcpp_lifecycle::LifecycleN
   goal_terminal_lookahead_max_dist_ = track("goal_terminal_lookahead_max_dist", 0.25);
   alignment_stable_cycles_ = track_int("alignment_stable_cycles", 1);
   transform_tolerance_ = track("transform_tolerance", 0.2);
+  stanley_wheelbase_ = track("stanley_wheelbase", 0.40);
+  stanley_heading_gain_ = track("stanley_heading_gain", 1.5);
+  stanley_cross_track_gain_ = track("stanley_cross_track_gain", 2.0);
+  stanley_speed_k_denominator_ = track("stanley_speed_k_denominator", 0.05);
+  stanley_lateral_speed_denominator_ = track("stanley_lateral_speed_denominator", 0.1);
+  stanley_curv_ff_gain_ = track("stanley_curv_ff_gain", 1.0);
+  stanley_angular_filter_alpha_ = track("stanley_angular_filter_alpha", 0.3);
+  stanley_max_curvature_ = track("stanley_max_curvature", 3.5);
+  stanley_max_steering_ = track("stanley_max_steering", 0.80);
+  stanley_curve_angular_budget_ratio_ = track("stanley_curve_angular_budget_ratio", 0.85);
+  stanley_terminal_slowdown_distance_ = track("stanley_terminal_slowdown_distance", 0.65);
+  stanley_terminal_speed_limit_ = track("stanley_terminal_speed_limit", 0.24);
+  stanley_terminal_error_speed_limit_ = track("stanley_terminal_error_speed_limit", 0.12);
+  stanley_terminal_lateral_error_threshold_ = track("stanley_terminal_lateral_error_threshold", 0.025);
+  stanley_terminal_heading_error_threshold_ = track("stanley_terminal_heading_error_threshold", 0.12);
+  stanley_speed_accel_limit_ = track("stanley_speed_accel_limit", 0.60);
+  stanley_speed_decel_limit_ = track("stanley_speed_decel_limit", 0.80);
+  stanley_speed_jerk_limit_ = track("stanley_speed_jerk_limit", 2.50);
+  stanley_speed_tracking_gain_ = track("stanley_speed_tracking_gain", 4.0);
+  stanley_coast_deceleration_ = track("stanley_coast_deceleration", 0.35);
+  stanley_terminal_coast_deceleration_ = track("stanley_terminal_coast_deceleration", 0.40);
+  stanley_coast_lookahead_distance_ = track("stanley_coast_lookahead_distance", 4.0);
+  stanley_min_speed_rise_clearance_ = track("stanley_min_speed_rise_clearance", 1.20);
+  stanley_terminal_heading_align_distance_ =
+    track("stanley_terminal_heading_align_distance", 0.60);
+  stanley_terminal_heading_align_gain_ =
+    track("stanley_terminal_heading_align_gain", 1.20);
+  stanley_terminal_heading_align_velocity_ =
+    track("stanley_terminal_heading_align_velocity", 0.08);
+  stanley_terminal_heading_align_deadband_ =
+    track("stanley_terminal_heading_align_deadband", 0.017453292519943295);
   if (!std::isfinite(base_linear_speed_) || base_linear_speed_ <= 0.0 ||
+    !std::isfinite(stanley_wheelbase_) || stanley_wheelbase_ <= 0.0 ||
+    !std::isfinite(stanley_heading_gain_) || stanley_heading_gain_ <= 0.0 ||
+    !std::isfinite(stanley_cross_track_gain_) || stanley_cross_track_gain_ <= 0.0 ||
+    !std::isfinite(stanley_speed_k_denominator_) || stanley_speed_k_denominator_ <= 0.0 ||
+    !std::isfinite(stanley_lateral_speed_denominator_) || stanley_lateral_speed_denominator_ <= 0.0 ||
+    !std::isfinite(stanley_curv_ff_gain_) || stanley_curv_ff_gain_ < 0.0 ||
+    !std::isfinite(stanley_angular_filter_alpha_) || stanley_angular_filter_alpha_ <= 0.0 ||
+    stanley_angular_filter_alpha_ > 1.0 ||
+    !std::isfinite(stanley_max_curvature_) || stanley_max_curvature_ <= 0.0 ||
+    !std::isfinite(stanley_max_steering_) || stanley_max_steering_ <= 0.0 ||
+    stanley_max_steering_ >= M_PI / 2.0 ||
+    !std::isfinite(stanley_curve_angular_budget_ratio_) ||
+    stanley_curve_angular_budget_ratio_ <= 0.0 || stanley_curve_angular_budget_ratio_ > 1.0 ||
+    !std::isfinite(stanley_terminal_slowdown_distance_) || stanley_terminal_slowdown_distance_ <= 0.0 ||
+    !std::isfinite(stanley_terminal_speed_limit_) || stanley_terminal_speed_limit_ <= 0.0 ||
+    !std::isfinite(stanley_terminal_error_speed_limit_) || stanley_terminal_error_speed_limit_ <= 0.0 ||
+    stanley_terminal_error_speed_limit_ > stanley_terminal_speed_limit_ ||
+    !std::isfinite(stanley_terminal_lateral_error_threshold_) ||
+    stanley_terminal_lateral_error_threshold_ <= 0.0 ||
+    !std::isfinite(stanley_terminal_heading_error_threshold_) ||
+    stanley_terminal_heading_error_threshold_ <= 0.0 ||
+    !std::isfinite(stanley_speed_accel_limit_) || stanley_speed_accel_limit_ <= 0.0 ||
+    !std::isfinite(stanley_speed_decel_limit_) || stanley_speed_decel_limit_ <= 0.0 ||
+    !std::isfinite(stanley_speed_jerk_limit_) || stanley_speed_jerk_limit_ <= 0.0 ||
+    !std::isfinite(stanley_speed_tracking_gain_) || stanley_speed_tracking_gain_ <= 0.0 ||
+    !std::isfinite(stanley_coast_deceleration_) || stanley_coast_deceleration_ <= 0.0 ||
+    stanley_coast_deceleration_ > stanley_speed_decel_limit_ ||
+    !std::isfinite(stanley_terminal_coast_deceleration_) ||
+    stanley_terminal_coast_deceleration_ <= 0.0 ||
+    stanley_terminal_coast_deceleration_ > stanley_speed_decel_limit_ ||
+    !std::isfinite(stanley_coast_lookahead_distance_) ||
+    stanley_coast_lookahead_distance_ <= 0.0 ||
+    !std::isfinite(stanley_min_speed_rise_clearance_) ||
+    stanley_min_speed_rise_clearance_ <= 0.0 ||
+    !std::isfinite(stanley_terminal_heading_align_distance_) ||
+    stanley_terminal_heading_align_distance_ <= 0.0 ||
+    !std::isfinite(stanley_terminal_heading_align_gain_) ||
+    stanley_terminal_heading_align_gain_ <= 0.0 ||
+    !std::isfinite(stanley_terminal_heading_align_velocity_) ||
+    stanley_terminal_heading_align_velocity_ <= 0.0 ||
+    !std::isfinite(stanley_terminal_heading_align_deadband_) ||
+    stanley_terminal_heading_align_deadband_ < 0.0 ||
     lookahead_dist_ <= 0.0 || min_lookahead_dist_ <= 0.0 || max_lookahead_dist_ < min_lookahead_dist_ ||
     !std::isfinite(tracking_angular_vel_limit_) || tracking_angular_vel_limit_ <= 0.0 ||
     !std::isfinite(tracking_max_angular_accel_) || tracking_max_angular_accel_ <= 0.0 ||
@@ -139,6 +446,8 @@ void AutonomousFixedPathController::configure(const rclcpp_lifecycle::LifecycleN
   }
   max_angular_ = parameter("max_angular_velocity", 0.4);
   max_accel_ = parameter("max_angular_acceleration", 0.8);
+  terminal_align_angular_velocity_ = parameter("terminal_align_angular_velocity", 0.08);
+  terminal_align_angular_acceleration_ = parameter("terminal_align_angular_acceleration", 0.15);
   obstacle_timeout_ = parameter("obstacle_timeout", 60.0);
   // 局部 Costmap 足迹停车开关：false时不再因代价地图障碍下发零速
   nav2_util::declare_parameter_if_not_declared(node_, name + ".obstacle_check_enabled", rclcpp::ParameterValue(true));
@@ -150,6 +459,7 @@ void AutonomousFixedPathController::configure(const rclcpp_lifecycle::LifecycleN
   resume_stable_duration_ = parameter("resume_stable_duration", 0.15);
   resume_distance_ = parameter("resume_distance", 0.2);
   resume_linear_acceleration_ = parameter("resume_linear_acceleration", 0.5);
+  start_release_jerk_ = parameter("start_release_jerk", 1.0);
   nav2_util::declare_parameter_if_not_declared(node_, name + ".rotation_distance", rclcpp::ParameterValue(1e-6));
   rotation_distance_ = node_->get_parameter(name + ".rotation_distance").as_double();
   nav2_util::declare_parameter_if_not_declared(node_, name + ".rotation_position_tolerance", rclcpp::ParameterValue(0.0));
@@ -223,6 +533,8 @@ void AutonomousFixedPathController::deactivate()
   handover_wait_since_ = -1.0;
   phase_ = Phase::STOPPED;
   track_stop_latched_ = false;
+  last_angular_velocity_ = 0.0;
+  last_track_telemetry_time_ = -1.0;
 }
 
 void AutonomousFixedPathController::cleanup()
@@ -818,9 +1130,10 @@ geometry_msgs::msg::TwistStamped AutonomousFixedPathController::computeVelocityC
       handover_wait_since_ = -1.0;
       advance_leg(cusp_euclid, "captured");
     }
-    else if (leg_ + 1 < legs_.size() && crossing_stopped)
+    else if (leg_ + 1 < legs_.size() && crossing_stopped &&
+      cusp_arc <= reversal_capture_radius_ + 0.05 &&
+      cusp_euclid <= reversal_capture_radius_ + 0.05)
     {
-      // 已停住但没进捕获半径：计时兜底，避免"不动、不失败"的静默卡死。
       if (handover_wait_since_ < 0.0)
       {
         handover_wait_since_ = time;
@@ -837,16 +1150,16 @@ geometry_msgs::msg::TwistStamped AutonomousFixedPathController::computeVelocityC
       {
         status("FAILED");
         RCLCPP_ERROR(node_->get_logger(),
-          "Autonomous fixed cusp handover stalled: leg=%zu euclid=%.4f arc=%.4f v=%.4f waited=%.1fs",
-          leg_, cusp_euclid, cusp_arc, velocity.linear.x, waited);
+          "Autonomous fixed cusp handover stalled: leg=%zu euclid=%.4f arc=%.4f v=%.4f waited=%.1fs capture=%.4f force=%.4f",
+          leg_, cusp_euclid, cusp_arc, velocity.linear.x, waited, reversal_capture_radius_, reversal_capture_radius_ + 0.02);
         throw nav2_core::PlannerException(
                 "Autonomous fixed cusp handover stalled: robot is stopped but the cusp is not captured");
       }
       else if (waited >= 0.5)
       {
         RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 1000,
-          "Autonomous fixed cusp handover waiting: leg=%zu euclid=%.4f arc=%.4f v=%.4f",
-          leg_, cusp_euclid, cusp_arc, velocity.linear.x);
+          "Autonomous fixed cusp handover waiting: leg=%zu euclid=%.4f arc=%.4f v=%.4f capture=%.4f force=%.4f",
+          leg_, cusp_euclid, cusp_arc, velocity.linear.x, reversal_capture_radius_, reversal_capture_radius_ + 0.02);
       }
     }
     else
@@ -892,13 +1205,19 @@ geometry_msgs::msg::TwistStamped AutonomousFixedPathController::computeVelocityC
     const bool heading_ok = std::abs(heading_error) <= rotation_gate_yaw_;
     const bool rate_ok = std::abs(measured.angular.z) <= rotation_gate_rate_;
     const bool position_ok = cusp_distance <= rotation_capture_radius_ + 0.02;
-    if (heading_ok && rate_ok && !position_ok)
+    const bool has_next_translation =
+      leg_ + 1 < legs_.size() && leg_kinds_[leg_ + 1] == LegKind::TRANSLATION;
+    const double handover_position_limit = std::max(
+      rotation_capture_radius_ + 0.02, rotation_position_tolerance_);
+    const bool handover_with_position_error =
+      has_next_translation && !position_ok && cusp_distance <= handover_position_limit;
+    if (heading_ok && rate_ok && !position_ok && !handover_with_position_error)
     {
-      // 原地旋转无法修正位置误差，继续转会一直转到超时，直接给出可读原因。
       status("FAILED");
       throw nav2_core::PlannerException(
               "Autonomous fixed rotation cannot finish: position " + std::to_string(cusp_distance) +
-              " m exceeds capture radius; heading is already aligned");
+              " m exceeds handover limit " + std::to_string(handover_position_limit) +
+              " m; heading is already aligned");
     }
     if (time - rotation_leg_since_ > rotation_budget_)
     {
@@ -919,10 +1238,15 @@ geometry_msgs::msg::TwistStamped AutonomousFixedPathController::computeVelocityC
     command.twist = geometry_msgs::msg::Twist();
     command.header.frame_id = costmap_->getBaseFrameID();
     command.header.stamp = node_->now();
-    // 加速前的航向门限：航向、残余角速度、位置三项同时满足，避免带着角度误差起步。
-    const bool aligned = heading_ok && rate_ok && position_ok;
+    const bool aligned = heading_ok && rate_ok && (position_ok || handover_with_position_error);
     if (aligned && leg_ + 1 < legs_.size())
     {
+      if (!position_ok)
+      {
+        RCLCPP_WARN(node_->get_logger(),
+          "Autonomous fixed rotation handover with position offset: leg=%zu cusp_distance=%.4fm limit=%.4fm; next translation leg will correct",
+          leg_, cusp_distance, handover_position_limit);
+      }
       ++leg_;
       rotation_leg_active_ = false;
       trim_direction_ = leg_directions_[leg_];
@@ -1029,7 +1353,10 @@ geometry_msgs::msg::TwistStamped AutonomousFixedPathController::computeVelocityC
     }
     if (phase == detail::FixedReviewPhase::ALIGN_GOAL)
     {
-      command.twist.angular.z = detail::autonomousHeadingCommand(yaw, measured.angular.z, max_angular_, max_accel_, period_, yaw_tolerance * 0.5);
+      const double align_tolerance = yaw_tolerance * 0.25;
+      command.twist.angular.z = rotateCommand(
+        yaw, align_tolerance, terminal_align_angular_velocity_,
+        terminal_align_angular_acceleration_, rotate_to_heading_kp_, measured).twist.angular.z;
     }
     ready_ = phase == detail::FixedReviewPhase::READY;
     status(detail::fixedReviewPhaseName(phase));
@@ -1138,19 +1465,29 @@ void AutonomousFixedPathController::loadTrackPath(const nav_msgs::msg::Path & pa
     start_speed_prebraking_ = true;
   }
   nearest_index_ = 0;
+  start_release_speed_limit_ = 0.0;
+  start_release_acceleration_ = 0.0;
+  speed_plan_initialized_ = false;
+  speed_plan_v_ = 0.0;
+  speed_plan_a_ = 0.0;
+  speed_plan_last_desired_ = 0.0;
+  speed_plan_feedforward_ = 0.0;
+  last_speed_rise_target_initialized_ = false;
+  last_angular_velocity_ = 0.0;
+  last_track_telemetry_time_ = -1.0;
   goal_tangent_index_ = goal_tangent_index;
   direction_sign_ = direction_cosine > 0.0 ? 1 : -1;
-  start_path_yaw_ = detail::fixedAngle(tf2::getYaw(path.poses.front().pose.orientation) + (direction_sign_ < 0 ? M_PI : 0.0));
+  start_path_yaw_ = detail::fixedAngle(start_motion_yaw);
   goal_path_yaw_ = goal_path_yaw;
   terminal_tangent_x_ = goal_tangent_x / goal_tangent_length;
   terminal_tangent_y_ = goal_tangent_y / goal_tangent_length;
   stable_cycles_ = 0;
   goal_braking_active_ = false;
+  goal_braking_target_limit_ = std::min(base_linear_speed_, speed_limit_);
+  goal_braking_margin_latched_ = 0.0;
   track_stop_latched_ = false;
   track_position_accurate_ = false;
   terminal_tracking_yaw_error_ = 0.0;
-  last_braking_command_magnitude_ = 0.0;
-  last_braking_update_time_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
   if (preserve_start)
   {
     // 续段：换向点两侧车头朝向相同，不需要重新对准，也不重新启用起步限速。
@@ -1165,7 +1502,19 @@ void AutonomousFixedPathController::loadTrackPath(const nav_msgs::msg::Path & pa
     direct_start_tracking_ = false;
     phase_ = Phase::ALIGN_START;
   }
-  LOG_INFO("固定路径跟踪段已装载，frame={}，路径点数={}，方向={}，起点切线={:.6f}rad，终点切线={:.6f}rad，续段={}", track_path_.header.frame_id, track_path_.poses.size(), direction_sign_ > 0 ? "forward" : "backward", start_path_yaw_, goal_path_yaw_, preserve_start ? 1 : 0);
+  double track_length = 0.0;
+  for (std::size_t index = 1; index < track_path_.poses.size(); ++index)
+  {
+    track_length += detail::fixedDistance(track_path_.poses[index - 1], track_path_.poses[index]);
+  }
+  const double track_heading_change = detail::fixedAngle(goal_path_yaw_ - start_path_yaw_);
+  const double mean_curvature = track_length > 1e-3 ? std::abs(track_heading_change) / track_length : 0.0;
+  stanley_curvature_half_baseline_ = std::clamp(0.35 * track_length, 0.05, 0.5);
+  const double front_orientation = tf2::getYaw(path.poses.front().pose.orientation);
+  const double desired_front_yaw = detail::fixedAngle(
+    start_motion_yaw + (direction_sign_ < 0 ? M_PI : 0.0));
+  const double front_heading_offset = detail::fixedAngle(front_orientation - desired_front_yaw);
+  LOG_INFO("固定路径跟踪段已装载，frame={}，路径点数={}，长度={:.3f}m，方向={}，起点切线={:.6f}rad，终点切线={:.6f}rad，航向变化={:.6f}rad，平均曲率={:.3f}1/m，曲率半臂={:.3f}m，起点姿态偏差={:.4f}rad，续段={}", track_path_.header.frame_id, track_path_.poses.size(), track_length, direction_sign_ > 0 ? "forward" : "backward", start_path_yaw_, goal_path_yaw_, track_heading_change, mean_curvature, stanley_curvature_half_baseline_, front_heading_offset, preserve_start ? 1 : 0);
 }
 
 // 按当前跟踪段生成速度命令。robot 已变换到路径坐标系，容差由调用方读取。
@@ -1238,7 +1587,8 @@ geometry_msgs::msg::TwistStamped AutonomousFixedPathController::trackCommand(
       }
       else
       {
-        return rotateCommand(yaw_error, direct_tracking_max_yaw_error_, rotate_to_heading_angular_vel_, tracking_max_angular_accel_, rotate_to_heading_kp_, measured);
+        const double rotate_target_tolerance = 0.5 * direct_tracking_max_yaw_error_;
+        return rotateCommand(yaw_error, rotate_target_tolerance, rotate_to_heading_angular_vel_, tracking_max_angular_accel_, rotate_to_heading_kp_, measured);
       }
     }
     else
@@ -1280,7 +1630,42 @@ geometry_msgs::msg::TwistStamped AutonomousFixedPathController::trackCommand(
       start_speed_guard_.resetStability();
     }
   }
-  const double effective_linear_limit = std::min(std::min(base_linear_speed_, speed_limit_), start_speed_guard_.active() ? start_offset_speed_limit_ : base_linear_speed_);
+  const double speed_ceiling = std::min(base_linear_speed_, speed_limit_);
+  const double active_ceiling = start_speed_guard_.active() ?
+    std::min(start_offset_speed_limit_, speed_ceiling) : speed_ceiling;
+  if (start_release_speed_limit_ > active_ceiling)
+  {
+    start_release_speed_limit_ = active_ceiling;
+    start_release_acceleration_ = 0.0;
+  }
+  else if (start_release_speed_limit_ < active_ceiling)
+  {
+    const double jerk = std::max(start_release_jerk_, 1e-3);
+    const double max_acceleration = std::max(resume_linear_acceleration_, 0.0);
+    const double remaining = active_ceiling - start_release_speed_limit_;
+    const double stopping_gain =
+      0.5 * start_release_acceleration_ * start_release_acceleration_ / jerk;
+    if (remaining <= stopping_gain)
+    {
+      start_release_acceleration_ = std::max(0.0, start_release_acceleration_ - jerk * period_);
+    }
+    else
+    {
+      start_release_acceleration_ = std::min(max_acceleration, start_release_acceleration_ + jerk * period_);
+    }
+    start_release_speed_limit_ = std::min(
+      active_ceiling, start_release_speed_limit_ + start_release_acceleration_ * period_);
+    if (start_release_speed_limit_ >= active_ceiling)
+    {
+      start_release_speed_limit_ = active_ceiling;
+      start_release_acceleration_ = 0.0;
+    }
+  }
+  else
+  {
+    start_release_acceleration_ = 0.0;
+  }
+  const double effective_linear_limit = start_release_speed_limit_;
   const auto & goal_position = track_path_.poses.back().pose.position;
   const double goal_delta_x = robot.pose.position.x - goal_position.x;
   const double goal_delta_y = robot.pose.position.y - goal_position.y;
@@ -1306,10 +1691,6 @@ geometry_msgs::msg::TwistStamped AutonomousFixedPathController::trackCommand(
   // 制动幅值始终按任务方向计算，倒车符号在最终输出附加。
   const double current_linear_velocity = std::max(0.0, static_cast<double>(direction_sign_) * measured.linear.x);
   const double stopping_distance = current_linear_velocity * current_linear_velocity / (2.0 * goal_linear_deceleration_);
-  const double expected_linear_velocity = terminal_convergence_enabled_ ? std::abs(measured.linear.x) : std::max(0.0, effective_linear_limit);
-  const double dynamic_terminal_lookahead_distance = std::clamp(
-    goal_terminal_lookahead_dist_ + goal_terminal_lookahead_speed_gain_ * (expected_linear_velocity - goal_terminal_lookahead_reference_speed_),
-    goal_terminal_lookahead_min_dist_, goal_terminal_lookahead_max_dist_);
   const auto terminal_position = detail::terminalPosition(goal_distance, goal_xy_tolerance, goal_stop_entry_tolerance_, goal_plane_crossed, track_stop_latched_, track_position_accurate_);
   if (!track_stop_latched_ && terminal_position.stopped)
   {
@@ -1317,7 +1698,7 @@ geometry_msgs::msg::TwistStamped AutonomousFixedPathController::trackCommand(
     track_position_accurate_ = terminal_position.accurate;
     terminal_tracking_yaw_error_ = goal_yaw_error;
     phase_ = Phase::STOPPED;
-    LOG_INFO("固定路径终点停车已锁存，位置误差={:.4f}m，终点纵向投影={:.4f}m，锁存跟踪航向误差={:.3f}rad（{:.2f}deg）", goal_distance, terminal_projection, terminal_tracking_yaw_error_, terminal_tracking_yaw_error_ * 180.0 / M_PI);
+    LOG_INFO("固定路径终点停车已锁存，位置误差={:.4f}m，容差={:.4f}m，入口容差={:.4f}m，终点纵向投影={:.4f}m，锁存跟踪航向误差={:.3f}rad（{:.2f}deg）", goal_distance, goal_xy_tolerance, stop_tolerance, terminal_projection, terminal_tracking_yaw_error_, terminal_tracking_yaw_error_ * 180.0 / M_PI);
   }
   else if (track_stop_latched_ && (goal_stop_entry_tolerance_ > 0.0 || terminal_convergence_enabled_))
   {
@@ -1331,55 +1712,288 @@ geometry_msgs::msg::TwistStamped AutonomousFixedPathController::trackCommand(
   {
     return zeroCommand();
   }
-  const double nominal_lookahead_distance = std::clamp(std::max(lookahead_dist_, std::abs(measured.linear.x) * lookahead_time_), min_lookahead_dist_, max_lookahead_dist_);
-  // 接近终点时收缩到末端动态前视。
-  const double normal_lookahead_distance = std::min(nominal_lookahead_distance, std::max(dynamic_terminal_lookahead_distance, goal_distance));
-  const double lookahead_distance = terminal_convergence_enabled_ ?
-    detail::terminalLookahead(normal_lookahead_distance, dynamic_terminal_lookahead_distance, goal_distance) : normal_lookahead_distance;
-  auto carrot = selectCarrot(nearest_index_, lookahead_distance);
-  carrot.header.frame_id = track_path_.header.frame_id;
-  carrot.header.stamp = robot.header.stamp;
-  geometry_msgs::msg::PoseStamped local_carrot;
-  if (!transformPose(costmap_->getBaseFrameID(), carrot, local_carrot))
+  const bool use_stanley = tracking_mode_ == "stanley";
+  const auto projection = projectOntoPath(track_path_, nearest_index_, robot.pose);
+  if (!projection.valid)
   {
-    throw nav2_core::PlannerException("Unable to transform fixed path lookahead point into robot frame");
+    throw nav2_core::PlannerException("Unable to project robot onto fixed path");
   }
-  const double carrot_distance_squared = local_carrot.pose.position.x * local_carrot.pose.position.x + local_carrot.pose.position.y * local_carrot.pose.position.y;
-  const double curvature = carrot_distance_squared > 1e-6 ? 2.0 * local_carrot.pose.position.y / carrot_distance_squared : 0.0;
-  double linear_magnitude = effective_linear_limit;
-  if (std::abs(curvature) > 1e-6)
+  const double path_heading_error = detail::fixedAngle(projection.path_yaw - vehicle_motion_yaw);
+  const double steering_speed = std::abs(measured.linear.x);
+  const double current_path_curvature =
+    signedCurvatureAt(
+      track_path_, nearest_index_, stanley_max_curvature_, stanley_curvature_half_baseline_);
+  const std::size_t lookahead_index = std::min(nearest_index_ + 1, track_path_.poses.size() - 1);
+  const double lookahead_path_curvature =
+    signedCurvatureAt(
+      track_path_, lookahead_index, stanley_max_curvature_, stanley_curvature_half_baseline_);
+  const double preview_curvature = previewMaxAbsCurvature(
+    track_path_, nearest_index_, stanley_max_curvature_,
+    std::clamp(base_linear_speed_, 0.5, 1.2), stanley_curvature_half_baseline_);
+  double feedback_curvature = 0.0;
+  double curvature = 0.0;
+  double steering_speed_curvature = 0.0;
+  if (use_stanley)
   {
-    linear_magnitude = std::min(linear_magnitude, tracking_angular_vel_limit_ / std::abs(curvature));
-    linear_magnitude = std::min(linear_magnitude, std::sqrt(0.1 / std::abs(curvature)));
+    const double scaled_cross_track_gain = stanley_cross_track_gain_ *
+      (steering_speed / (stanley_speed_k_denominator_ + steering_speed));
+    const double lateral_steering = std::atan2(
+      scaled_cross_track_gain * projection.lateral_error,
+      steering_speed + stanley_lateral_speed_denominator_);
+    const double feedback_steering = std::clamp(
+      stanley_heading_gain_ * path_heading_error - lateral_steering,
+      -stanley_max_steering_, stanley_max_steering_);
+    feedback_curvature = std::tan(feedback_steering) / stanley_wheelbase_;
+    const double path_curvature =
+      std::abs(lookahead_path_curvature) > std::abs(current_path_curvature) ?
+      lookahead_path_curvature : current_path_curvature;
+    curvature = std::clamp(
+      stanley_curv_ff_gain_ * path_curvature + feedback_curvature,
+      -stanley_max_curvature_, stanley_max_curvature_);
+    steering_speed_curvature =
+      std::max(std::abs(curvature), std::abs(feedback_curvature));
   }
-  const double effective_braking_margin = detail::brakingMargin(dynamic_goal_braking_margin_enabled_, false, measured.linear.x, goal_braking_min_distance_margin_, goal_braking_distance_margin_, goal_braking_margin_transition_speed_);
-  const double braking_reaction_distance = current_linear_velocity * goal_braking_reaction_time_ + effective_braking_margin;
-  const double braking_activation_distance = std::max(approach_velocity_scaling_dist_, stopping_distance + braking_reaction_distance);
+  else
+  {
+    const double expected_linear_velocity = terminal_convergence_enabled_ ?
+      std::abs(measured.linear.x) : std::max(0.0, effective_linear_limit);
+    const double dynamic_terminal_lookahead_distance = std::clamp(
+      goal_terminal_lookahead_dist_ + goal_terminal_lookahead_speed_gain_ *
+      (expected_linear_velocity - goal_terminal_lookahead_reference_speed_),
+      goal_terminal_lookahead_min_dist_, goal_terminal_lookahead_max_dist_);
+    const double nominal_lookahead_distance = std::clamp(
+      std::max(lookahead_dist_, steering_speed * lookahead_time_),
+      min_lookahead_dist_, max_lookahead_dist_);
+    const double normal_lookahead_distance = std::min(
+      nominal_lookahead_distance,
+      std::max(dynamic_terminal_lookahead_distance, goal_distance));
+    const double lookahead_distance = terminal_convergence_enabled_ ?
+      detail::terminalLookahead(normal_lookahead_distance, dynamic_terminal_lookahead_distance, goal_distance) :
+      normal_lookahead_distance;
+    auto carrot = selectCarrot(nearest_index_, lookahead_distance);
+    carrot.header.frame_id = track_path_.header.frame_id;
+    carrot.header.stamp = robot.header.stamp;
+    geometry_msgs::msg::PoseStamped local_carrot;
+    if (!transformPose(costmap_->getBaseFrameID(), carrot, local_carrot))
+    {
+      throw nav2_core::PlannerException("Unable to transform fixed path lookahead point into robot frame");
+    }
+    const double carrot_distance_squared =
+      local_carrot.pose.position.x * local_carrot.pose.position.x +
+      local_carrot.pose.position.y * local_carrot.pose.position.y;
+    const double rpp_curvature = carrot_distance_squared > 1e-6 ?
+      2.0 * local_carrot.pose.position.y / carrot_distance_squared : 0.0;
+    curvature = std::clamp(
+      static_cast<double>(direction_sign_) * rpp_curvature, -10.0, 10.0);
+    feedback_curvature = curvature;
+    steering_speed_curvature =
+      std::max(std::abs(curvature), std::abs(preview_curvature));
+  }
+  const double angular_speed_budget = use_stanley ?
+    tracking_angular_vel_limit_ * stanley_curve_angular_budget_ratio_ :
+    tracking_angular_vel_limit_;
+  double curvature_speed_target = coastingCurvatureSpeedLimit(
+    track_path_, nearest_index_, stanley_max_curvature_, stanley_curvature_half_baseline_,
+    speed_ceiling, angular_speed_budget, stanley_coast_deceleration_,
+    stanley_coast_lookahead_distance_);
+  if (steering_speed_curvature > 1e-6)
+  {
+    curvature_speed_target = std::min(
+      curvature_speed_target,
+      std::min(
+        angular_speed_budget / steering_speed_curvature,
+        std::sqrt(0.1 / steering_speed_curvature)));
+  }
+  if (effective_remaining > stanley_terminal_slowdown_distance_)
+  {
+    const double terminal_coast_allowed = std::sqrt(
+      stanley_terminal_speed_limit_ * stanley_terminal_speed_limit_ +
+      2.0 * stanley_terminal_coast_deceleration_ *
+      (effective_remaining - stanley_terminal_slowdown_distance_));
+    curvature_speed_target = std::min(curvature_speed_target, terminal_coast_allowed);
+  }
+  if (!last_speed_rise_target_initialized_)
+  {
+    last_speed_rise_target_ = curvature_speed_target;
+    last_speed_rise_target_initialized_ = true;
+  }
+  else if (curvature_speed_target > last_speed_rise_target_ + 1e-4)
+  {
+    const double ahead_minimum = previewMinCurvatureSpeedLimit(
+      track_path_, nearest_index_, stanley_max_curvature_, stanley_curvature_half_baseline_,
+      speed_ceiling, angular_speed_budget, stanley_min_speed_rise_clearance_);
+    if (ahead_minimum < curvature_speed_target - 1e-3)
+    {
+      curvature_speed_target = std::min(curvature_speed_target, last_speed_rise_target_);
+    }
+  }
+  last_speed_rise_target_ = curvature_speed_target;
+  bool terminal_slow_active = false;
+  bool terminal_error_slow_active = false;
+  if (effective_remaining <= stanley_terminal_slowdown_distance_)
+  {
+    terminal_slow_active = true;
+    double terminal_speed_target = stanley_terminal_speed_limit_;
+    const double lateral_ratio =
+      std::abs(projection.lateral_error) / stanley_terminal_lateral_error_threshold_;
+    const double heading_ratio =
+      std::abs(path_heading_error) / stanley_terminal_heading_error_threshold_;
+    const double error_ratio = std::max(lateral_ratio, heading_ratio);
+    if (error_ratio > 1.0)
+    {
+      terminal_error_slow_active = true;
+      const double blend = std::clamp((error_ratio - 1.0) / 0.5, 0.0, 1.0);
+      terminal_speed_target =
+        stanley_terminal_speed_limit_ * (1.0 - blend) +
+        stanley_terminal_error_speed_limit_ * blend;
+    }
+    curvature_speed_target = std::min(curvature_speed_target, terminal_speed_target);
+  }
+  double desired_speed = std::min(curvature_speed_target, effective_linear_limit);
+  const double effective_braking_margin = detail::brakingMargin(
+    dynamic_goal_braking_margin_enabled_, false, measured.linear.x,
+    goal_braking_min_distance_margin_, goal_braking_distance_margin_,
+    goal_braking_margin_transition_speed_);
+  const double braking_reaction_distance =
+    current_linear_velocity * goal_braking_reaction_time_ + effective_braking_margin;
+  const double braking_activation_distance = std::max(
+    approach_velocity_scaling_dist_, stopping_distance + braking_reaction_distance);
   if (!goal_braking_active_ && effective_remaining <= braking_activation_distance)
   {
     goal_braking_active_ = true;
-    last_braking_command_magnitude_ = linear_magnitude;
-    last_braking_update_time_ = node_->now();
+    goal_braking_margin_latched_ = std::max(braking_reaction_distance, 0.0);
+    goal_braking_target_limit_ = speed_ceiling;
     LOG_INFO("固定路径进入终点平滑制动，剩余距离={:.4f}m，当前速度={:.4f}m/s，制动距离={:.4f}m，目标减速度={:.3f}m/s^2", remaining, current_linear_velocity, stopping_distance, goal_linear_deceleration_);
   }
   if (goal_braking_active_)
   {
-    const double braking_distance_remaining = std::max(effective_remaining - braking_reaction_distance, 0.0);
-    double braking_target = std::min(linear_magnitude, std::sqrt(2.0 * goal_linear_deceleration_ * braking_distance_remaining));
-    // 尚未进入位置容差时保留微量接近速度。
+    const double braking_distance_remaining =
+      std::max(effective_remaining - goal_braking_margin_latched_, 0.0);
+    double braking_target =
+      std::sqrt(2.0 * goal_linear_deceleration_ * braking_distance_remaining);
     if (goal_distance > stop_tolerance)
     {
-      braking_target = std::min(linear_magnitude, std::max(braking_target, goal_final_approach_velocity_));
+      braking_target = std::max(
+        braking_target,
+        std::min(goal_final_approach_velocity_, goal_braking_target_limit_));
     }
-    // 终点制动保持单调递减，避免一旦命令掉到 0（恢复、低速入场）后永久锁死在 0。
-    linear_magnitude = detail::boundedBrakingCommand(last_braking_command_magnitude_, braking_target);
-    last_braking_command_magnitude_ = linear_magnitude;
+    goal_braking_target_limit_ = std::min(goal_braking_target_limit_, braking_target);
+    desired_speed = std::min(desired_speed, goal_braking_target_limit_);
   }
+  if (!speed_plan_initialized_)
+  {
+    speed_plan_v_ = std::min(std::abs(measured.linear.x), speed_ceiling);
+    speed_plan_a_ = 0.0;
+    speed_plan_last_desired_ = desired_speed;
+    speed_plan_feedforward_ = 0.0;
+    speed_plan_initialized_ = true;
+  }
+  const double dt = std::max(period_, 1e-4);
+  const double desired_rate = std::clamp(
+    (desired_speed - speed_plan_last_desired_) / dt,
+    -stanley_speed_decel_limit_, stanley_speed_accel_limit_);
+  constexpr double kDesiredRateFilterTau = 0.15;
+  const double feedforward_alpha = dt / (kDesiredRateFilterTau + dt);
+  speed_plan_feedforward_ += feedforward_alpha * (desired_rate - speed_plan_feedforward_);
+  speed_plan_last_desired_ = desired_speed;
+  const double speed_error = desired_speed - speed_plan_v_;
+  const double tracking_gain = speed_error < 0.0 ?
+    2.0 * stanley_speed_tracking_gain_ : stanley_speed_tracking_gain_;
+  const double accel_reference = std::clamp(
+    tracking_gain * speed_error + speed_plan_feedforward_,
+    -stanley_speed_decel_limit_, stanley_speed_accel_limit_);
+  double next_accel = std::clamp(
+    accel_reference,
+    speed_plan_a_ - stanley_speed_jerk_limit_ * dt,
+    speed_plan_a_ + stanley_speed_jerk_limit_ * dt);
+  double next_speed = speed_plan_v_ + next_accel * dt;
+  if (desired_speed >= speed_plan_v_)
+  {
+    if (next_speed > desired_speed)
+    {
+      next_speed = desired_speed;
+      next_accel = 0.0;
+    }
+  }
+  else if (next_speed < desired_speed)
+  {
+    next_speed = desired_speed;
+    next_accel = 0.0;
+  }
+  if (next_speed <= 0.0)
+  {
+    next_speed = 0.0;
+    next_accel = 0.0;
+  }
+  speed_plan_v_ = next_speed;
+  speed_plan_a_ = next_accel;
+  const double linear_magnitude = speed_plan_v_;
   geometry_msgs::msg::TwistStamped command;
   command.header.frame_id = costmap_->getBaseFrameID();
   command.header.stamp = node_->now();
   command.twist.linear.x = static_cast<double>(direction_sign_) * linear_magnitude;
-  command.twist.angular.z = std::clamp(command.twist.linear.x * curvature, -tracking_angular_vel_limit_, tracking_angular_vel_limit_);
+  double terminal_heading_angular = 0.0;
+  if (effective_remaining <= stanley_terminal_heading_align_distance_)
+  {
+    const double fade_distance =
+      std::min(0.20, 0.4 * stanley_terminal_heading_align_distance_);
+    const double align_blend = std::clamp(
+      (stanley_terminal_heading_align_distance_ - effective_remaining) /
+      std::max(fade_distance, 1e-3), 0.0, 1.0);
+    const double lateral_abs = std::abs(projection.lateral_error);
+    const double lateral_gate_full = 0.3 * stanley_terminal_lateral_error_threshold_;
+    const double lateral_gate_zero = 0.6 * stanley_terminal_lateral_error_threshold_;
+    const double lateral_gate = std::clamp(
+      (lateral_gate_zero - lateral_abs) /
+      std::max(lateral_gate_zero - lateral_gate_full, 1e-3), 0.0, 1.0);
+    const double path_heading_abs = std::abs(path_heading_error);
+    const double heading_gate = std::clamp(
+      (stanley_terminal_heading_error_threshold_ - path_heading_abs) /
+      std::max(0.5 * stanley_terminal_heading_error_threshold_, 1e-3), 0.0, 1.0);
+    const double terminal_align_error = detail::fixedAngle(
+      tf2::getYaw(track_path_.poses.back().pose.orientation) -
+      tf2::getYaw(robot.pose.orientation));
+    const double abs_error = std::abs(terminal_align_error);
+    if (abs_error > stanley_terminal_heading_align_deadband_)
+    {
+      const double effective_error = std::copysign(
+        abs_error - stanley_terminal_heading_align_deadband_, terminal_align_error);
+      terminal_heading_angular = std::clamp(
+        stanley_terminal_heading_align_gain_ * effective_error * align_blend *
+        lateral_gate * heading_gate,
+        -stanley_terminal_heading_align_velocity_,
+        stanley_terminal_heading_align_velocity_);
+    }
+  }
+  const double raw_angular = std::clamp(
+    linear_magnitude * curvature + terminal_heading_angular,
+    -tracking_angular_vel_limit_, tracking_angular_vel_limit_);
+  last_angular_velocity_ = stanley_angular_filter_alpha_ * raw_angular +
+    (1.0 - stanley_angular_filter_alpha_) * last_angular_velocity_;
+  command.twist.angular.z = std::clamp(
+    last_angular_velocity_, -tracking_angular_vel_limit_, tracking_angular_vel_limit_);
+  const double telemetry_time = node_->now().seconds();
+  const double telemetry_period =
+    effective_remaining <= stanley_terminal_slowdown_distance_ ? 0.1 : 0.5;
+  if (last_track_telemetry_time_ < 0.0 || telemetry_time < last_track_telemetry_time_ ||
+    telemetry_time - last_track_telemetry_time_ >= telemetry_period)
+  {
+    last_track_telemetry_time_ = telemetry_time;
+    LOG_INFO(
+      "Stanley 诊断: leg={} dir={} 点={} 剩余={:.3f}m 终点距={:.3f}m 横偏={:.4f}m 航偏={:.4f}rad "
+      "实测v={:.3f} 目标v原={:.3f} 目标v滤={:.3f} 限速v={:.3f} 指令v={:.3f} "
+      "κ当前={:.3f} κ前瞻={:.3f} κ反馈={:.3f} κ预览={:.3f} κ指令={:.3f} "
+      "弯道w预算={:.3f} 段末降速={} 误差降速={} w原={:.3f} w滤={:.3f} 容差={:.3f}",
+      leg_, direction_sign_ > 0 ? "forward" : "backward", track_path_.poses.size(),
+      effective_remaining, goal_distance, projection.lateral_error, path_heading_error,
+      steering_speed, curvature_speed_target, desired_speed, speed_plan_v_,
+      static_cast<double>(direction_sign_) * linear_magnitude,
+      current_path_curvature, lookahead_path_curvature, feedback_curvature,
+      preview_curvature, curvature,
+      angular_speed_budget,
+      terminal_slow_active ? "ON" : "OFF", terminal_error_slow_active ? "ON" : "OFF",
+      raw_angular, last_angular_velocity_, goal_xy_tolerance);
+  }
   return command;
 }
 
