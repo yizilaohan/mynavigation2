@@ -138,6 +138,12 @@ void ChassisControlSubscriber::processUnifiedCommand()
   {
     if (authority_ != Authority::HANDOVER)
     {
+      const double motion_age =
+        state.valid ? std::chrono::duration<double>(now - state.receive_time).count() : -1.0;
+      LOG_WARN(
+        "统一出口运动反馈不新鲜，取消导航并保持零速: motion_valid={} motion_age_s={:.3f} "
+        "motion_timeout_s={:.3f} authority={}",
+        state.valid, motion_age, config_.motion_state_timeout, static_cast<int>(authority_));
       config_.request_takeover();
       authority_ = Authority::HANDOVER;
       handover_since_ = now;
