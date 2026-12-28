@@ -163,7 +163,7 @@ planner_server:
       # 障碍代价权重。
       cost_penalty: 2.0
       # 原地旋转代价。
-      rotation_penalty: 5.0
+      rotation_penalty: 8.0
       # 远期路径代价折扣。
       retrospective_penalty: 0.015
       # 状态格运动基元文件路径。
@@ -755,6 +755,9 @@ controller_server:
       alignment_stable_cycles: 1
       # 允许的 TF 时间误差，单位秒。
       transform_tolerance: 0.2
+
+    AutonomousFixedPathController:
+      tracking_mode: "stanley"
 
     # 保留的采样预测控制器参数，当前两条执行通道的插件列表由 launch 明确选择。
     MPPI:

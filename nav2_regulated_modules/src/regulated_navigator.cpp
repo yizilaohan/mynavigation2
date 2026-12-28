@@ -58,10 +58,9 @@ RegulatedNavigator::RegulatedNavigator(const rclcpp::NodeOptions & options) : na
   declare_parameter("feedback_frequency", 5.0);
   declare_parameter("replan_frequency", 1.0);
   declare_parameter("autonomous_fixed_max_speed", 0.5);
-  declare_parameter("autonomous_fixed_xy_tolerance", 0.01);
+  declare_parameter("autonomous_fixed_xy_tolerance", 0.03);
   declare_parameter("autonomous_fixed_yaw_tolerance", 0.15726646259971647);
-  // 中间段节点回退容差为 0.01 米，统一 Lattice 配置将其覆盖为 0.02 米。
-  declare_parameter("autonomous_fixed_cusp_xy_tolerance", 0.01);
+  declare_parameter("autonomous_fixed_cusp_xy_tolerance", 0.03);
   // 冻结路径分段判据，必须与控制器一致；状态格路径的毫米级拼接残差需按半格归为旋转段。
   declare_parameter("autonomous_fixed_rotation_distance", 1e-6);
   // 旋转段的位置验收半径，与控制器同名参数一致；默认 0 表示沿用中间段容差。
@@ -348,9 +347,9 @@ nav2_util::CallbackReturn RegulatedNavigator::on_configure(const rclcpp_lifecycl
         throw std::invalid_argument(std::string(parameter) + " must be finite and positive");
       }
     }
-    if (get_parameter("autonomous_fixed_xy_tolerance").as_double() > 0.01)
+    if (get_parameter("autonomous_fixed_xy_tolerance").as_double() > 0.03)
     {
-      throw std::invalid_argument("autonomous_fixed_xy_tolerance must not exceed 0.01 m");
+      throw std::invalid_argument("autonomous_fixed_xy_tolerance must not exceed 0.03 m");
     }
     if (get_parameter("autonomous_fixed_resume_stable_duration").as_double() >= get_parameter("autonomous_fixed_short_pause_timeout").as_double())
     {
