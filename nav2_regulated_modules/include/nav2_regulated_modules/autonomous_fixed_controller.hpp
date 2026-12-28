@@ -1,4 +1,3 @@
-// 声明半自主冻结路径控制器。跟踪核心（起步对准、前视曲率、终点制动、最近点搜索）已内联，
 // 与 fixed_path 模式的 FixedPathController 完全独立，不再通过组合复用该控制器。
 #ifndef NAV2_REGULATED_MODULES__AUTONOMOUS_FIXED_CONTROLLER_HPP_
 #define NAV2_REGULATED_MODULES__AUTONOMOUS_FIXED_CONTROLLER_HPP_
@@ -182,6 +181,7 @@ private:
   double min_lookahead_dist_ = 0.25;
   double max_lookahead_dist_ = 0.75;
   double lookahead_time_ = 1.5;
+  std::string tracking_mode_ = "stanley";
   double start_position_tolerance_ = 1.20;
   double direct_tracking_lateral_tolerance_ = 0.20;
   double start_offset_speed_limit_ = 0.30;
@@ -197,6 +197,40 @@ private:
   double tracking_angular_vel_limit_ = 0.4;
   double tracking_max_angular_accel_ = 0.8;
   double rotate_to_heading_kp_ = 1.5;
+  double terminal_align_angular_velocity_ = 0.08;
+  double terminal_align_angular_acceleration_ = 0.15;
+  double stanley_wheelbase_ = 0.40;
+  double stanley_heading_gain_ = 1.5;
+  double stanley_cross_track_gain_ = 2.0;
+  double stanley_speed_k_denominator_ = 0.05;
+  double stanley_lateral_speed_denominator_ = 0.1;
+  double stanley_curv_ff_gain_ = 1.0;
+  double stanley_angular_filter_alpha_ = 0.3;
+  double stanley_max_curvature_ = 3.5;
+  double stanley_max_steering_ = 0.80;
+  double stanley_curve_angular_budget_ratio_ = 0.85;
+  double stanley_terminal_slowdown_distance_ = 0.65;
+  double stanley_terminal_speed_limit_ = 0.24;
+  double stanley_terminal_error_speed_limit_ = 0.12;
+  double stanley_terminal_lateral_error_threshold_ = 0.025;
+  double stanley_terminal_heading_error_threshold_ = 0.12;
+  double stanley_curvature_half_baseline_ = 0.50;
+  double stanley_speed_accel_limit_ = 0.60;
+  double stanley_speed_decel_limit_ = 0.80;
+  double stanley_speed_jerk_limit_ = 2.50;
+  double stanley_speed_tracking_gain_ = 4.0;
+  double stanley_coast_deceleration_ = 0.35;
+  double stanley_terminal_coast_deceleration_ = 0.40;
+  double stanley_coast_lookahead_distance_ = 4.0;
+  double stanley_min_speed_rise_clearance_ = 1.20;
+  double stanley_terminal_heading_align_distance_ = 0.60;
+  double stanley_terminal_heading_align_gain_ = 1.20;
+  double stanley_terminal_heading_align_velocity_ = 0.08;
+  double stanley_terminal_heading_align_deadband_ = 0.017453292519943295;
+  double last_speed_rise_target_ = 0.0;
+  bool last_speed_rise_target_initialized_ = false;
+  double last_angular_velocity_ = 0.0;
+  double last_track_telemetry_time_ = -1.0;
   double min_approach_linear_velocity_ = 0.005;
   double approach_velocity_scaling_dist_ = 0.8;
   double goal_linear_deceleration_ = 0.25;
@@ -265,10 +299,13 @@ private:
   // 旋转段的位置验收半径；节点回退为 0，统一 Lattice 配置传入 0.05 米。
   double rotation_position_tolerance_ = 0.0;
   double rotation_distance_ = 0.008;
-  double curvature_speed_limit_ = 0.0;
-  bool curvature_speed_limit_initialized_ = false;
-  double curvature_speed_target_filtered_ = 0.0;
-  bool curvature_speed_target_initialized_ = false;
+  double speed_plan_v_ = 0.0;
+  double speed_plan_a_ = 0.0;
+  double speed_plan_last_desired_ = 0.0;
+  double speed_plan_feedforward_ = 0.0;
+  bool speed_plan_initialized_ = false;
+  double goal_braking_target_limit_ = 0.0;
+  double goal_braking_margin_latched_ = 0.0;
   std::optional<double> blocked_;
   std::optional<double> clear_;
 };
